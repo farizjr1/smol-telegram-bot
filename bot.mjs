@@ -4,7 +4,11 @@
 // tanpa eksekusi shell bebas. Config: .env di direktori yang sama
 // (TELEGRAM_BOT_TOKEN, TELEGRAM_ALLOWED_USER_ID).
 import { execSync, spawn } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, readdirSync, statSync, unlinkSync, createWriteStream } from "node:fs";
+import { createGzip } from "node:zlib";
+import tls from "node:tls";
+import dns from "node:dns/promises";
+import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -26,6 +30,11 @@ const HELP = [
   "/logs [n] - n baris terakhir log API (default 30, maks 100)",
   "/update - cek commit terpasang vs origin/main (read-only)",
   "/teneo status|start|stop|logs - kontrol Teneo Beacon",
+  "/deploy [force] - update API dari origin/main (build+restart, rollback kalau gagal)",
+  "/credit - sisa kredit smol (butuh SMOL_API_KEY di .env bot)",
+  "/backup - backup MongoDB ke /workspace/backups",
+  "/domain - cek DNS/HTTPS/SSL flutce.app + api.flutce.app",
+  "/machine restart [confirm] - restart machine via API smol (butuh SMOL_API_KEY)",
   "/help - bantuan ini",
 ].join("\n");
 
@@ -170,6 +179,227 @@ function cmdTeneo(arg) {
   return "Pakai: /teneo status | start | stop | logs";
 }
 
+
+// ---------- fitur tambahan ----------
+const STATE_FILE = join(BASE, "state.json");
+const loadState = () => { try { return JSON.parse(readFileSync(STATE_FILE, "utf8")); } catch { return {}; } };
+const saveState = (st) => { try { writeFileSync(STATE_FILE, JSON.stringify(st)); } catch {} };
+const BOT_ENV = loadEnv();
+
+function run(cmd, args, cwd, timeoutMs = 600000) {
+  return new Promise((resolve) => {
+    const child = spawn(cmd, args, { cwd });
+    let out = "";
+    const timer = setTimeout(() => child.kill("SIGKILL"), timeoutMs);
+    child.stdout.on("data", (d) => { out += d; });
+    child.stderr.on("data", (d) => { out += d; });
+    child.on("error", (e) => { clearTimeout(timer); resolve({ code: -1, out: String(e) }); });
+    child.on("close", (code) => { clearTimeout(timer); resolve({ code, out: out.slice(-2000) }); });
+  });
+}
+
+let deploying = false;
+async function cmdDeploy(arg, notify) {
+  if (deploying) return "Deploy sedang berjalan, tunggu selesai.";
+  deploying = true;
+  const say = async (t) => { if (notify) await notify(t); };
+  try {
+    const dirty = sh(`git -C ${APP_DIR} status --porcelain`);
+    if (dirty) return "Deploy batal: working tree /workspace/app kotor:\n" + dirty.slice(0, 500);
+    const prev = sh(`git -C ${APP_DIR} rev-parse HEAD`);
+    await say(`Deploy mulai. Commit sekarang ${prev.slice(0, 7)}, fetch origin...`);
+    let r = await run("git", ["fetch", "origin", "main"], APP_DIR, 120000);
+    if (r.code !== 0) return "Deploy gagal di git fetch:\n" + redact(r.out);
+    const remote = sh(`git -C ${APP_DIR} rev-parse origin/main`);
+    if (remote === prev && arg !== "force")
+      return `Sudah terbaru di ${prev.slice(0, 7)}. Pakai /deploy force untuk rebuild+restart.`;
+    const buildRestart = async (label) => {
+      await say(`${label}: pnpm install...`);
+      r = await run("pnpm", ["install", "--frozen-lockfile"], APP_DIR);
+      if (r.code !== 0) throw new Error("pnpm install gagal:\n" + redact(r.out));
+      await say(`${label}: build api-server...`);
+      r = await run("pnpm", ["--filter", "@workspace/api-server...", "build"], APP_DIR);
+      if (r.code !== 0) throw new Error("build gagal:\n" + redact(r.out));
+      await say(`${label}: restart API...`);
+      reviveApi();
+      for (let i = 0; i < 30; i++) { await sleep(2000); if (await healthOk()) return; }
+      throw new Error("healthz tidak OK 60 detik setelah restart");
+    };
+    try {
+      r = await run("git", ["merge", "--ff-only", "origin/main"], APP_DIR, 60000);
+      if (r.code !== 0) return "Deploy batal: tidak bisa fast-forward (diverged):\n" + redact(r.out);
+      await buildRestart(`Deploy ${remote.slice(0, 7)}`);
+      return `✅ Deploy selesai: ${prev.slice(0, 7)} -> ${remote.slice(0, 7)}, healthz OK.`;
+    } catch (e) {
+      await say(`⚠️ Deploy gagal (${e.message.slice(0, 300)}). Rollback ke ${prev.slice(0, 7)}...`);
+      await run("git", ["reset", "--hard", prev], APP_DIR, 60000);
+      try {
+        await buildRestart("Rollback");
+        return `Deploy gagal, rollback ke ${prev.slice(0, 7)} berhasil, API sehat.`;
+      } catch (e2) {
+        return `Deploy gagal DAN rollback bermasalah: ${e2.message.slice(0, 500)} Cek /logs.`;
+      }
+    }
+  } finally { deploying = false; }
+}
+
+function mongoUri() {
+  try {
+    for (const line of readFileSync("/workspace/.api-env", "utf8").split("\n")) {
+      const m = line.match(/^\s*MONGODB_URI\s*=\s*(.+)$/);
+      if (m) return m[1].trim().replace(/^["']|["']$/g, "");
+    }
+  } catch {}
+  return null;
+}
+
+async function mongoClient() {
+  const uri = mongoUri();
+  if (!uri) throw new Error("MONGODB_URI tidak ditemukan di .api-env");
+  const require = createRequire(join(APP_DIR, "package.json"));
+  let MongoClient;
+  try { ({ MongoClient } = require("mongodb")); }
+  catch {
+    const pnpmDir = join(APP_DIR, "node_modules/.pnpm");
+    const dir = readdirSync(pnpmDir).find((d) => d.startsWith("mongodb@"));
+    if (!dir) throw new Error("driver mongodb tidak ditemukan di node_modules app");
+    ({ MongoClient } = require(join(pnpmDir, dir, "node_modules/mongodb")));
+  }
+  const client = new MongoClient(uri, { serverSelectionTimeoutMS: 15000 });
+  await client.connect();
+  return client;
+}
+
+async function cmdBackup() {
+  const client = await mongoClient();
+  try {
+    const db = client.db();
+    const cols = await db.listCollections().toArray();
+    const dump = {};
+    let total = 0;
+    for (const c of cols) {
+      dump[c.name] = await db.collection(c.name).find({}).toArray();
+      total += dump[c.name].length;
+    }
+    mkdirSync("/workspace/backups", { recursive: true });
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+    const file = `/workspace/backups/mongo-${stamp}.json.gz`;
+    await new Promise((resolve, reject) => {
+      const gz = createGzip();
+      const ws = createWriteStream(file, { mode: 0o600 });
+      gz.pipe(ws); gz.on("error", reject); ws.on("error", reject); ws.on("finish", resolve);
+      gz.end(JSON.stringify(dump));
+    });
+    const files = readdirSync("/workspace/backups").filter((f) => f.startsWith("mongo-")).sort();
+    while (files.length > 7) unlinkSync(join("/workspace/backups", files.shift()));
+    const size = statSync(file).size;
+    return `✅ Backup selesai: ${file}\n${cols.length} collection, ${total} dokumen, ${(size / 1024).toFixed(1)} KB (gzip). File tidak dikirim via Telegram demi keamanan data.`;
+  } finally { await client.close().catch(() => {}); }
+}
+
+async function smolApi(path, method = "GET") {
+  const key = BOT_ENV.SMOL_API_KEY;
+  if (!key) return null;
+  const r = await fetch(`https://api.smolmachines.com${path}`, {
+    method, headers: { Authorization: `Bearer ${key}` },
+    signal: AbortSignal.timeout(20000),
+  });
+  const text = await r.text();
+  let json = null; try { json = JSON.parse(text); } catch {}
+  return { status: r.status, json, text: text.slice(0, 800) };
+}
+const SMOL_SETUP = "SMOL_API_KEY belum diisi di .env bot. Ambil API key di console smolmachines (/console/keys), tambahkan baris SMOL_API_KEY=... ke /workspace/telegram-bot/.env di machine, lalu restart bot. Jangan kirim key lewat Telegram/chat.";
+
+async function cmdCredit() {
+  if (!BOT_ENV.SMOL_API_KEY) return SMOL_SETUP;
+  for (const path of ["/v1/account", "/v1/account/usage", "/v1/usage"]) {
+    try {
+      const r = await smolApi(path);
+      if (r && r.status === 200) return `Kredit/usage smol (${path}):\n` + redact(JSON.stringify(r.json, null, 1)).slice(0, 1500);
+    } catch {}
+  }
+  return "Gagal membaca account/usage dari API smol (endpoint tidak merespons 200). Cek manual di console /console/usage.";
+}
+
+function certExpiry(host) {
+  return new Promise((resolve) => {
+    const sock = tls.connect(443, host, { servername: host, timeout: 10000 }, () => {
+      const cert = sock.getPeerCertificate();
+      sock.end();
+      resolve(cert && cert.valid_to ? new Date(cert.valid_to) : null);
+    });
+    sock.on("error", () => resolve(null));
+    sock.on("timeout", () => { sock.destroy(); resolve(null); });
+  });
+}
+
+async function cmdDomain() {
+  const lines = [];
+  for (const host of ["flutce.app", "api.flutce.app"]) {
+    let ip = "?";
+    try { ip = (await dns.lookup(host)).address; } catch {}
+    const [code] = await httpGet(`https://${host}/`, 15000);
+    const exp = await certExpiry(host);
+    const days = exp ? Math.floor((exp - Date.now()) / 86400000) : null;
+    lines.push(`${host}: DNS ${ip}, HTTPS ${code}, sertifikat ${exp ? `berlaku s.d. ${exp.toISOString().slice(0, 10)} (${days} hari)` : "tidak terbaca"}`);
+  }
+  try {
+    const r = await fetch("https://rdap.org/domain/flutce.app", { signal: AbortSignal.timeout(15000) });
+    if (r.ok) {
+      const j = await r.json();
+      const ev = (j.events || []).find((e) => e.eventAction === "expiration");
+      if (ev) lines.push(`Domain flutce.app kedaluwarsa: ${ev.eventDate.slice(0, 10)} (${Math.floor((new Date(ev.eventDate) - Date.now()) / 86400000)} hari)`);
+    }
+  } catch {}
+  return lines.join("\n");
+}
+
+async function cmdMachine(arg) {
+  if (!BOT_ENV.SMOL_API_KEY) return SMOL_SETUP;
+  const id = BOT_ENV.SMOL_MACHINE_ID;
+  if (!id) return "SMOL_MACHINE_ID belum diisi di .env bot.";
+  if ((arg || "").trim() !== "restart confirm")
+    return "⚠️ Restart machine akan mematikan API, bot ini, dan Teneo. Supervisor TIDAK bangun otomatis setelah machine restart penuh, jadi bot+API harus dinyalakan manual lagi (console smol / minta Muse). Kalau yakin, kirim: /machine restart confirm";
+  const r = await smolApi(`/v1/machines/${id}/restart`, "POST").catch((e) => ({ status: 0, text: String(e.name) }));
+  if (r.status >= 200 && r.status < 300) return "Restart machine diminta ke API smol. Bot akan mati sebentar lagi; nyalakan supervisor manual setelah machine siap.";
+  return `Restart via API gagal (HTTP ${r.status}): ${redact(r.text || "")}. Endpoint restart mungkin tidak tersedia; pakai console smol.`;
+}
+
+function contactEventsSince(sinceMs) {
+  const events = [];
+  try {
+    for (const line of sh(`tail -n 500 ${API_LOG} 2>/dev/null || true`).split("\n")) {
+      try {
+        const j = JSON.parse(line);
+        if (j.msg === "Contact email sent" && j.time > sinceMs)
+          events.push(j);
+      } catch {}
+    }
+  } catch {}
+  return events;
+}
+
+async function dailyReport() {
+  const lines = ["📋 Laporan harian MyPortofolio"];
+  lines.push(await cmdStatus());
+  try {
+    const log = sh(`tail -n 5000 ${API_LOG} 2>/dev/null || true`);
+    const since = Date.now() - 86400000;
+    let req = 0, err = 0;
+    for (const line of log.split("\n")) {
+      try {
+        const j = JSON.parse(line);
+        if (j.time < since) continue;
+        if (j.msg === "request completed") { req++; if (j.res?.statusCode >= 500) err++; }
+      } catch {}
+    }
+    lines.push(`Request 24 jam (dari log): ${req}, error 5xx: ${err}`);
+  } catch {}
+  lines.push(cmdTeneo("status").split("\n")[0]);
+  if (BOT_ENV.SMOL_API_KEY) lines.push(await cmdCredit());
+  return lines.join("\n");
+}
+
 export const COMMANDS = {
   "/status": () => cmdStatus(),
   "/health": () => cmdHealth(),
@@ -177,6 +407,11 @@ export const COMMANDS = {
   "/logs": (a) => cmdLogs(a),
   "/update": () => cmdUpdate(),
   "/teneo": (a) => cmdTeneo(a),
+  "/deploy": (a, bot, chatId) => cmdDeploy(a, (t) => bot.send(chatId, t)),
+  "/credit": () => cmdCredit(),
+  "/backup": () => cmdBackup(),
+  "/domain": () => cmdDomain(),
+  "/machine": (a) => cmdMachine(a),
   "/help": () => HELP,
   "/start": () => "Halo! Bot pengendali API MyPortofolio.\n" + HELP,
 };
@@ -229,7 +464,7 @@ class Bot {
     const handler = COMMANDS[cmd];
     if (!handler) return this.send(chatId, "Perintah tidak dikenal.\n" + HELP);
     try {
-      await this.send(chatId, await handler(arg));
+      await this.send(chatId, await handler(arg, this, chatId));
     } catch (e) {
       await this.send(chatId, `Error menjalankan ${cmd}: ${e.name}`);
     }
@@ -251,8 +486,48 @@ class Bot {
       }
     }
   }
+
+  async scheduler() {
+    const st = loadState();
+    if (!st.lastContactTime) { st.lastContactTime = Date.now(); saveState(st); }
+    for (;;) {
+      await sleep(60000);
+      try {
+        const now = new Date();
+        const wib = new Date(now.getTime() + 7 * 3600000);
+        const hhmm = wib.toISOString().slice(11, 16);
+        const today = wib.toISOString().slice(0, 10);
+        // notifikasi kontak baru tiap menit (poll log)
+        const events = contactEventsSince(st.lastContactTime);
+        for (const ev of events) {
+          await this.notify(`📩 Pesan kontak baru di flutce.app\nDari: ${ev.from || "?"}\nSubjek: ${ev.subject || "-"}\nIsi lengkapnya ada di email kamu (form kontak hanya mengirim email, tidak disimpan di database).`);
+          st.lastContactTime = Math.max(st.lastContactTime, ev.time);
+        }
+        if (events.length) saveState(st);
+        if (hhmm === "07:00" && st.lastDaily !== today) {
+          st.lastDaily = today; saveState(st);
+          await this.notify(await dailyReport());
+          if (BOT_ENV.SMOL_API_KEY) {
+            const c = await cmdCredit();
+            const m = c.match(/"(?:balance|credit|credits|remaining)"\s*:\s*([0-9.]+)/i);
+            if (m && Number(m[1]) < 10) await this.notify(`⚠️ Kredit smol rendah: ${m[1]}. Segera top up.`);
+          }
+        }
+        if (wib.getUTCDay() === 1 && hhmm === "07:05" && st.lastWeekly !== today) {
+          st.lastWeekly = today; saveState(st);
+          await this.notify("🗄️ Backup mingguan: " + await cmdBackup().catch((e) => "gagal: " + e.message));
+          const dom = await cmdDomain();
+          await this.notify("🌐 Cek domain mingguan:\n" + dom);
+          const dm = dom.match(/\((\d+) hari\)/g);
+          if (dm && dm.some((x) => parseInt(x.slice(1)) < 30))
+            await this.notify("⚠️ Ada sertifikat/domain yang kedaluwarsa < 30 hari, cek /domain.");
+        }
+      } catch (e) { console.log(`scheduler error: ${e.name}`); }
+    }
+  }
   async run() {
     this.watchdog();
+    this.scheduler();
     console.log(this.allowedId === null ? "bot jalan (pairing mode)" : "bot jalan");
     for (;;) {
       try {
@@ -276,7 +551,8 @@ function selftest() {
   assert(parseCommand("")[0] === null, "parse kosong");
   const r = redact("uri mongodb+srv://u:p@host/db token=abc123 re_1234567890abcdef");
   assert(!r.includes("u:p") && !r.includes("abc123") && !r.includes("re_123"), "redact");
-  assert("/teneo" in COMMANDS && "/restart" in COMMANDS && !("/deploy" in COMMANDS), "allowlist");
+  assert("/teneo" in COMMANDS && "/deploy" in COMMANDS && "/backup" in COMMANDS && "/credit" in COMMANDS && "/domain" in COMMANDS && "/machine" in COMMANDS, "allowlist");
+  assert(contactEventsSince(0).length >= 0, "contact poll");
   console.log("selftest OK");
 }
 

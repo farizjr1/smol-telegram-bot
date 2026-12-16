@@ -56,6 +56,8 @@ Semua konfigurasi lewat file `.env` (lihat `.env.example`):
 |---|---|
 | `TELEGRAM_BOT_TOKEN` | Token dari @BotFather (wajib, secret) |
 | `TELEGRAM_ALLOWED_USER_ID` | User ID Telegram yang boleh memberi perintah |
+| `SMOL_API_KEY` | Opsional, untuk `/credit` dan `/machine restart` |
+| `SMOL_MACHINE_ID` | Opsional, ID machine untuk `/machine restart` |
 
 ## Catatan
 
@@ -64,3 +66,18 @@ Semua konfigurasi lewat file `.env` (lihat `.env.example`):
 - Log bot ada di `bot.log` di folder yang sama.
 - Ganti token kapan pun lewat BotFather (`/revoke`), lalu perbarui `.env`.
 - Jangan pernah commit file `.env` — sudah tercantum di `.gitignore`.
+
+## Perintah tambahan
+
+- `/deploy [force]` — update api-server dari `origin/main`: fetch, fast-forward,
+  install, build, restart, cek healthz; rollback otomatis kalau gagal.
+- `/backup` — export MongoDB ke `/workspace/backups/*.json.gz` (simpan 7 terakhir,
+  juga otomatis tiap Senin 07.05 WIB). File tidak dikirim via Telegram.
+- `/domain` — cek DNS, HTTPS, masa berlaku sertifikat dan domain (cek mingguan,
+  alert kalau < 30 hari).
+- `/credit` — sisa kredit smol (butuh `SMOL_API_KEY`); alert harian kalau rendah.
+- `/machine restart confirm` — restart machine via API smol (butuh
+  `SMOL_API_KEY` + `SMOL_MACHINE_ID`). Bot ikut mati dan supervisor harus
+  dinyalakan manual setelah machine siap.
+- Notifikasi otomatis: pesan form kontak baru (dipantau dari log API, isi
+  lengkapnya tetap di email), laporan harian 07.00 WIB, watchdog API.
