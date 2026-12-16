@@ -14,6 +14,10 @@ const RUN_API = "/workspace/run-api.sh";
 const APP_DIR = "/workspace/app";
 const LOCAL_HEALTH = "http://127.0.0.1:8080/api/healthz";
 const PUBLIC_HEALTH = "https://api.flutce.app/api/healthz";
+const TENEO_DIR = "/workspace/teneo";
+const TENEO_LOG = TENEO_DIR + "/teneo.log";
+const TENEO_RUN = TENEO_DIR + "/run-teneo.sh";
+const TENEO_ENABLED = TENEO_DIR + "/enabled";
 const HELP = [
   "Perintah:",
   "/status - uptime, load, RAM, disk, proses API, healthz",
@@ -21,6 +25,7 @@ const HELP = [
   "/restart - restart api-server",
   "/logs [n] - n baris terakhir log API (default 30, maks 100)",
   "/update - cek commit terpasang vs origin/main (read-only)",
+  "/teneo status|start|stop|logs - kontrol Teneo Beacon",
   "/help - bantuan ini",
 ].join("\n");
 
@@ -130,12 +135,48 @@ function cmdUpdate() {
     (cur === remote ? "Sudah terbaru." : "Ada update di main (belum dideploy).");
 }
 
+const teneoPids = () =>
+  sh("pgrep -f 'teneo-beacon --quiet' || true").split(/\s+/).filter((p) => /^\d+$/.test(p));
+const stripAnsi = (t) => t.replace(/\x1b\[[0-9;]*m/g, "");
+
+function cmdTeneo(arg) {
+  const sub = (arg || "status").trim().split(/\s+/)[0].toLowerCase();
+  if (sub === "status") {
+    const pids = teneoPids();
+    const tail = stripAnsi(sh(`tail -n 60 ${TENEO_LOG} 2>/dev/null || true`));
+    const pair = tail.match(/hub\.teneo\.pro\/pair\?code=[A-Z0-9]+/g);
+    const paired = /paired|connected|online|earning/i.test(tail) && !/pairing required/i.test(tail.split("\n").slice(-5).join("\n"));
+    return [
+      `Teneo Beacon: ${pids.length ? `jalan (pid ${pids.join(", ")})` : "tidak jalan"}`,
+      `Versi: ${sh(`${TENEO_DIR}/teneo-beacon --version 2>/dev/null || echo ?`)}`,
+      pair && pids.length ? `Pairing (kode berlaku 300 detik, ambil yang terbaru via /teneo logs): https://${pair[pair.length - 1]}` : (paired ? "Status log: terhubung/paired." : "Belum paired atau status belum terbaca, cek /teneo logs."),
+    ].join("\n");
+  }
+  if (sub === "start") {
+    sh(`touch ${TENEO_ENABLED}`);
+    if (!teneoPids().length && !sh("pgrep -f 'run-teneo[.]sh' || true"))
+      spawn("setsid", ["nohup", TENEO_RUN], { detached: true, stdio: "ignore" }).unref();
+    return "Teneo Beacon dinyalakan. Tunggu ~30 detik lalu /teneo status; kalau belum paired, link pairing ada di /teneo logs.";
+  }
+  if (sub === "stop") {
+    sh(`rm -f ${TENEO_ENABLED}`);
+    const pids = teneoPids();
+    if (pids.length) sh(`kill ${pids.join(" ")}`);
+    return "Teneo Beacon dimatikan (tidak akan restart otomatis sampai /teneo start).";
+  }
+  if (sub === "logs") {
+    return redact(stripAnsi(sh(`tail -n 40 ${TENEO_LOG} 2>/dev/null || echo '(log teneo tidak ditemukan)'`))).slice(-3500);
+  }
+  return "Pakai: /teneo status | start | stop | logs";
+}
+
 export const COMMANDS = {
   "/status": () => cmdStatus(),
   "/health": () => cmdHealth(),
   "/restart": () => cmdRestart(),
   "/logs": (a) => cmdLogs(a),
   "/update": () => cmdUpdate(),
+  "/teneo": (a) => cmdTeneo(a),
   "/help": () => HELP,
   "/start": () => "Halo! Bot pengendali API MyPortofolio.\n" + HELP,
 };
@@ -235,7 +276,7 @@ function selftest() {
   assert(parseCommand("")[0] === null, "parse kosong");
   const r = redact("uri mongodb+srv://u:p@host/db token=abc123 re_1234567890abcdef");
   assert(!r.includes("u:p") && !r.includes("abc123") && !r.includes("re_123"), "redact");
-  assert("/restart" in COMMANDS && !("/deploy" in COMMANDS), "allowlist");
+  assert("/teneo" in COMMANDS && "/restart" in COMMANDS && !("/deploy" in COMMANDS), "allowlist");
   console.log("selftest OK");
 }
 

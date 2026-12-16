@@ -16,6 +16,12 @@ tambahan, memakai long polling (tidak butuh webhook/domain).
   - `/restart` — restart api-server (menghidupkan supervisor kalau mati)
   - `/logs [n]` — log API terakhir (secret disensor)
   - `/update` — cek commit terpasang vs `origin/main` (read-only)
+  - `/teneo status|start|stop|logs` — kontrol Teneo Beacon CLI resmi
+    (`/workspace/teneo/`, supervisor `run-teneo.sh`, flag `enabled`).
+    Pairing: jalankan `/teneo start`, ambil link `hub.teneo.pro/pair?code=...`
+    terbaru dari `/teneo logs` (kode berlaku 300 detik), buka sambil login
+    di Expedition Hub dan konfirmasi. Hanya satu Beacon per IP yang earning;
+    IP datacenter belum tentu earning.
   - `/help` — daftar perintah
 - **Aman secara bawaan** — hanya satu user ID Telegram yang dilayani,
   pengguna lain diabaikan diam-diam. Tidak ada eksekusi perintah shell bebas,
