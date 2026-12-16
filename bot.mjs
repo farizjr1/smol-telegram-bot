@@ -27,12 +27,12 @@ const HELP = [
   "/status - uptime, load, RAM, disk, proses API, healthz",
   "/health - cek healthz lokal + publik",
   "/restart - restart api-server",
-  "/logs [n] - n baris terakhir log API (default 30, maks 100)",
+  "/logs [n|file] - n baris terakhir log API (default 30), atau file = kirim 500 baris terakhir sebagai dokumen (secret disensor)",
   "/update - cek commit terpasang vs origin/main (read-only)",
   "/teneo status|start|stop|logs - kontrol Teneo Beacon",
   "/deploy [force] - update API dari origin/main (build+restart, rollback kalau gagal)",
   "/credit - sisa kredit smol (butuh SMOL_API_KEY di .env bot)",
-  "/backup - backup MongoDB ke /workspace/backups",
+  "/backup - backup MongoDB, file .json.gz dikirim ke Telegram sebagai dokumen",
   "/domain - cek DNS/HTTPS/SSL flutce.app + api.flutce.app",
   "/machine restart [confirm] - restart machine via API smol (butuh SMOL_API_KEY)",
   "/help - bantuan ini",
@@ -58,6 +58,13 @@ export function redact(text) {
     .replace(/re_[A-Za-z0-9_]{10,}/g, "[redacted]")
     .replace(/\b\d{6,}:[A-Za-z0-9_-]{20,}\b/g, "[redacted]");
 }
+
+export const MAX_DOC_BYTES = 50 * 1024 * 1024; // batas dokumen bot Telegram
+export const docTooLarge = (size) => size > MAX_DOC_BYTES;
+export const fmtSize = (size) =>
+  size >= 1024 * 1024 ? `${(size / 1024 / 1024).toFixed(2)} MB` : `${(size / 1024).toFixed(1)} KB`;
+export const backupCaption = (stamp, cols, total, size) =>
+  `🗄️ Backup MongoDB MyPortofolio\nTanggal: ${stamp} UTC\n${cols} collection, ${total} dokumen, ${fmtSize(size)} (gzip)`;
 
 function sh(cmd, timeout = 15000) {
   try {
@@ -129,7 +136,17 @@ async function cmdRestart() {
   return `Restart: ${action}. Tapi healthz belum OK setelah 24 detik, cek /logs.`;
 }
 
-function cmdLogs(arg) {
+async function cmdLogs(arg, bot, chatId) {
+  if ((arg || "").trim().toLowerCase() === "file") {
+    const text = redact(sh(`tail -n 500 ${API_LOG} 2>/dev/null || echo '(log tidak ditemukan)'`));
+    const name = `api-log-${new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19)}.txt`;
+    if (bot && chatId) {
+      const sent = await bot.sendDocument(chatId, Buffer.from(text), name,
+        "📄 Log API 500 baris terakhir (secret disensor)");
+      return sent ? "Log terkirim sebagai dokumen di atas." : "Gagal mengirim dokumen log, coba /logs biasa.";
+    }
+    return text.slice(-3500);
+  }
   let n = parseInt(arg, 10);
   if (!Number.isFinite(n)) n = 30;
   n = Math.max(1, Math.min(100, n));
@@ -199,26 +216,41 @@ function run(cmd, args, cwd, timeoutMs = 600000) {
 }
 
 let deploying = false;
-async function cmdDeploy(arg, notify) {
+async function cmdDeploy(arg, notify, bot, chatId) {
   if (deploying) return "Deploy sedang berjalan, tunggu selesai.";
   deploying = true;
-  const say = async (t) => { if (notify) await notify(t); };
+  const deployLog = [];
+  const say = async (t) => { deployLog.push(t); if (notify) await notify(t); };
+  const finish = async (text) => {
+    deployLog.push(text);
+    if (bot && chatId) {
+      const name = `deploy-${new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19)}.log`;
+      await bot.sendDocument(chatId, Buffer.from(redact(deployLog.join("\n"))), name,
+        "📄 Log deploy (secret disensor)").catch(() => false);
+    }
+    return text;
+  };
+  const loggedRun = async (...a) => {
+    const res = await run(...a);
+    deployLog.push(`$ ${a[0]} ${(a[1] || []).join(" ")} (exit ${res.code})\n${redact(res.out)}`);
+    return res;
+  };
   try {
     const dirty = sh(`git -C ${APP_DIR} status --porcelain`);
-    if (dirty) return "Deploy batal: working tree /workspace/app kotor:\n" + dirty.slice(0, 500);
+    if (dirty) return finish("Deploy batal: working tree /workspace/app kotor:\n" + dirty.slice(0, 500));
     const prev = sh(`git -C ${APP_DIR} rev-parse HEAD`);
     await say(`Deploy mulai. Commit sekarang ${prev.slice(0, 7)}, fetch origin...`);
-    let r = await run("git", ["fetch", "origin", "main"], APP_DIR, 120000);
-    if (r.code !== 0) return "Deploy gagal di git fetch:\n" + redact(r.out);
+    let r = await loggedRun("git", ["fetch", "origin", "main"], APP_DIR, 120000);
+    if (r.code !== 0) return finish("Deploy gagal di git fetch:\n" + redact(r.out));
     const remote = sh(`git -C ${APP_DIR} rev-parse origin/main`);
     if (remote === prev && arg !== "force")
-      return `Sudah terbaru di ${prev.slice(0, 7)}. Pakai /deploy force untuk rebuild+restart.`;
+      return finish(`Sudah terbaru di ${prev.slice(0, 7)}. Pakai /deploy force untuk rebuild+restart.`);
     const buildRestart = async (label) => {
       await say(`${label}: pnpm install...`);
-      r = await run("pnpm", ["install", "--frozen-lockfile"], APP_DIR);
+      r = await loggedRun("pnpm", ["install", "--frozen-lockfile"], APP_DIR);
       if (r.code !== 0) throw new Error("pnpm install gagal:\n" + redact(r.out));
       await say(`${label}: build api-server...`);
-      r = await run("pnpm", ["--filter", "@workspace/api-server...", "build"], APP_DIR);
+      r = await loggedRun("pnpm", ["--filter", "@workspace/api-server...", "build"], APP_DIR);
       if (r.code !== 0) throw new Error("build gagal:\n" + redact(r.out));
       await say(`${label}: restart API...`);
       reviveApi();
@@ -226,18 +258,18 @@ async function cmdDeploy(arg, notify) {
       throw new Error("healthz tidak OK 60 detik setelah restart");
     };
     try {
-      r = await run("git", ["merge", "--ff-only", "origin/main"], APP_DIR, 60000);
-      if (r.code !== 0) return "Deploy batal: tidak bisa fast-forward (diverged):\n" + redact(r.out);
+      r = await loggedRun("git", ["merge", "--ff-only", "origin/main"], APP_DIR, 60000);
+      if (r.code !== 0) return finish("Deploy batal: tidak bisa fast-forward (diverged):\n" + redact(r.out));
       await buildRestart(`Deploy ${remote.slice(0, 7)}`);
-      return `✅ Deploy selesai: ${prev.slice(0, 7)} -> ${remote.slice(0, 7)}, healthz OK.`;
+      return finish(`✅ Deploy selesai: ${prev.slice(0, 7)} -> ${remote.slice(0, 7)}, healthz OK.`);
     } catch (e) {
       await say(`⚠️ Deploy gagal (${e.message.slice(0, 300)}). Rollback ke ${prev.slice(0, 7)}...`);
-      await run("git", ["reset", "--hard", prev], APP_DIR, 60000);
+      await loggedRun("git", ["reset", "--hard", prev], APP_DIR, 60000);
       try {
         await buildRestart("Rollback");
-        return `Deploy gagal, rollback ke ${prev.slice(0, 7)} berhasil, API sehat.`;
+        return finish(`Deploy gagal, rollback ke ${prev.slice(0, 7)} berhasil, API sehat.`);
       } catch (e2) {
-        return `Deploy gagal DAN rollback bermasalah: ${e2.message.slice(0, 500)} Cek /logs.`;
+        return finish(`Deploy gagal DAN rollback bermasalah: ${e2.message.slice(0, 500)} Cek /logs.`);
       }
     }
   } finally { deploying = false; }
@@ -270,7 +302,7 @@ async function mongoClient() {
   return client;
 }
 
-async function cmdBackup() {
+async function cmdBackup(bot, chatId) {
   const client = await mongoClient();
   try {
     const db = client.db();
@@ -293,7 +325,17 @@ async function cmdBackup() {
     const files = readdirSync("/workspace/backups").filter((f) => f.startsWith("mongo-")).sort();
     while (files.length > 7) unlinkSync(join("/workspace/backups", files.shift()));
     const size = statSync(file).size;
-    return `✅ Backup selesai: ${file}\n${cols.length} collection, ${total} dokumen, ${(size / 1024).toFixed(1)} KB (gzip). File tidak dikirim via Telegram demi keamanan data.`;
+    const caption = backupCaption(stamp, cols.length, total, size);
+    if (bot && chatId) {
+      if (docTooLarge(size))
+        return `✅ Backup selesai: ${file}\n${cols.length} collection, ${total} dokumen, ${fmtSize(size)} (gzip). File melebihi batas dokumen Telegram 50 MB, jadi tidak diunggah; file tetap tersimpan di machine.`;
+      const sent = await bot.sendDocument(chatId, readFileSync(file),
+        `mongo-backup-${stamp}.json.gz`, caption);
+      return sent
+        ? `✅ Backup selesai dan file-nya terkirim sebagai dokumen di atas.\n${cols.length} collection, ${total} dokumen, ${fmtSize(size)} (gzip). Salinan juga tersimpan di ${file}.`
+        : `✅ Backup selesai: ${file}\n${cols.length} collection, ${total} dokumen, ${fmtSize(size)} (gzip). Tapi unggahan dokumen ke Telegram gagal, file tetap tersimpan di machine.`;
+    }
+    return `✅ Backup selesai: ${file}\n${cols.length} collection, ${total} dokumen, ${fmtSize(size)} (gzip).`;
   } finally { await client.close().catch(() => {}); }
 }
 
@@ -404,12 +446,12 @@ export const COMMANDS = {
   "/status": () => cmdStatus(),
   "/health": () => cmdHealth(),
   "/restart": () => cmdRestart(),
-  "/logs": (a) => cmdLogs(a),
+  "/logs": (a, bot, chatId) => cmdLogs(a, bot, chatId),
   "/update": () => cmdUpdate(),
   "/teneo": (a) => cmdTeneo(a),
-  "/deploy": (a, bot, chatId) => cmdDeploy(a, (t) => bot.send(chatId, t)),
+  "/deploy": (a, bot, chatId) => cmdDeploy(a, (t) => bot.send(chatId, t), bot, chatId),
   "/credit": () => cmdCredit(),
-  "/backup": () => cmdBackup(),
+  "/backup": (a, bot, chatId) => cmdBackup(bot, chatId),
   "/domain": () => cmdDomain(),
   "/machine": (a) => cmdMachine(a),
   "/help": () => HELP,
@@ -443,6 +485,27 @@ class Bot {
       await this.api("sendMessage", { chat_id: chatId, text: String(text).slice(0, 4000) }, 15000);
     } catch (e) {
       console.log(`sendMessage gagal: ${e.name}`);
+    }
+  }
+  async sendDocument(chatId, buffer, filename, caption) {
+    try {
+      if (docTooLarge(buffer.length)) {
+        await this.send(chatId, `File ${filename} (${fmtSize(buffer.length)}) melebihi batas dokumen Telegram 50 MB, tidak diunggah.`);
+        return false;
+      }
+      const form = new FormData();
+      form.append("chat_id", String(chatId));
+      if (caption) form.append("caption", String(caption).slice(0, 1024));
+      form.append("document", new Blob([buffer]), filename);
+      const r = await fetch(`https://api.telegram.org/bot${this.token}/sendDocument`, {
+        method: "POST", body: form, signal: AbortSignal.timeout(120000),
+      });
+      const j = await r.json().catch(() => null);
+      if (!j?.ok) console.log(`sendDocument gagal: HTTP ${r.status} ${j?.description || ""}`.slice(0, 200));
+      return Boolean(j?.ok);
+    } catch (e) {
+      console.log(`sendDocument gagal: ${e.name}`);
+      return false;
     }
   }
   notify(text) {
@@ -515,7 +578,7 @@ class Bot {
         }
         if (wib.getUTCDay() === 1 && hhmm === "07:05" && st.lastWeekly !== today) {
           st.lastWeekly = today; saveState(st);
-          await this.notify("🗄️ Backup mingguan: " + await cmdBackup().catch((e) => "gagal: " + e.message));
+          await this.notify("🗄️ Backup mingguan: " + await cmdBackup(this, this.allowedId).catch((e) => "gagal: " + e.message));
           const dom = await cmdDomain();
           await this.notify("🌐 Cek domain mingguan:\n" + dom);
           const dm = dom.match(/\((\d+) hari\)/g);
@@ -553,11 +616,27 @@ function selftest() {
   assert(!r.includes("u:p") && !r.includes("abc123") && !r.includes("re_123"), "redact");
   assert("/teneo" in COMMANDS && "/deploy" in COMMANDS && "/backup" in COMMANDS && "/credit" in COMMANDS && "/domain" in COMMANDS && "/machine" in COMMANDS, "allowlist");
   assert(contactEventsSince(0).length >= 0, "contact poll");
+  assert(!docTooLarge(1024) && docTooLarge(MAX_DOC_BYTES + 1), "batas dokumen 50MB");
+  assert(backupCaption("2026-01-01", 5, 14, 4096).includes("5 collection, 14 dokumen"), "caption backup");
+  assert(fmtSize(2048) === "2.0 KB" && fmtSize(2 * 1024 * 1024) === "2.00 MB", "fmtSize");
   console.log("selftest OK");
 }
 
 if (process.argv.includes("--selftest")) {
   selftest();
+} else if (process.argv.includes("--backup-send")) {
+  // Uji sekali jalan: buat backup dan unggah dokumennya ke user yang diizinkan.
+  const env = loadEnv();
+  const allowed = /^\d+$/.test(env.TELEGRAM_ALLOWED_USER_ID || "")
+    ? Number(env.TELEGRAM_ALLOWED_USER_ID) : null;
+  if (!env.TELEGRAM_BOT_TOKEN || !allowed) {
+    console.log("--backup-send butuh TELEGRAM_BOT_TOKEN dan TELEGRAM_ALLOWED_USER_ID di .env");
+    process.exit(1);
+  }
+  const bot = new Bot(env.TELEGRAM_BOT_TOKEN, allowed);
+  cmdBackup(bot, allowed)
+    .then((t) => { console.log(t); })
+    .catch((e) => { console.log("backup-send gagal: " + e.message); process.exit(1); });
 } else {
   const env = loadEnv();
   if (!env.TELEGRAM_BOT_TOKEN) {

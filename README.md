@@ -14,7 +14,8 @@ tambahan, memakai long polling (tidak butuh webhook/domain).
   - `/status` — uptime, load, RAM, disk, proses API, hasil healthz
   - `/health` — cek healthz lokal dan publik
   - `/restart` — restart api-server (menghidupkan supervisor kalau mati)
-  - `/logs [n]` — log API terakhir (secret disensor)
+  - `/logs [n|file]` — log API terakhir (secret disensor); `file` mengirim
+    500 baris terakhir sebagai dokumen `.txt`
   - `/update` — cek commit terpasang vs `origin/main` (read-only)
   - `/teneo status|start|stop|logs` — kontrol Teneo Beacon CLI resmi
     (`/workspace/teneo/`, supervisor `run-teneo.sh`, flag `enabled`).
@@ -71,8 +72,13 @@ Semua konfigurasi lewat file `.env` (lihat `.env.example`):
 
 - `/deploy [force]` — update api-server dari `origin/main`: fetch, fast-forward,
   install, build, restart, cek healthz; rollback otomatis kalau gagal.
+  Selesai/gagal, log deploy (secret disensor) dilampirkan sebagai dokumen.
 - `/backup` — export MongoDB ke `/workspace/backups/*.json.gz` (simpan 7 terakhir,
-  juga otomatis tiap Senin 07.05 WIB). File tidak dikirim via Telegram.
+  juga otomatis tiap Senin 07.05 WIB) dan file-nya **diunggah ke Telegram
+  sebagai dokumen** dengan caption tanggal, jumlah collection/dokumen, dan
+  ukuran. Kalau file melebihi batas dokumen Telegram 50 MB, bot memberi tahu
+  dan file tetap tersimpan di machine. Backup mingguan otomatis juga mengunggah
+  dokumennya.
 - `/domain` — cek DNS, HTTPS, masa berlaku sertifikat dan domain (cek mingguan,
   alert kalau < 30 hari).
 - `/credit` — sisa kredit smol (butuh `SMOL_API_KEY`); alert harian kalau rendah.
